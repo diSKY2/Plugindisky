@@ -51,7 +51,15 @@ public:
                && (in == juce::AudioChannelSet::mono() || in == juce::AudioChannelSet::stereo());
     }
 
-    void processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) override {
+    // Loudest sample since the window last asked.
+    std::atomic<float> level { 0 };
+
+    void processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi) override {
+        process(buffer, midi);
+        level = std::max(level.load(), buffer.getMagnitude(0, buffer.getNumSamples()));
+    }
+
+    void process(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) {
         juce::ScopedNoDenormals noDenormals;
         if (value("bypass") > 0.5f) return;
         engine.set(params());
@@ -110,49 +118,143 @@ private:
     juce::AudioBuffer<float> spare;
 };
 
-class Editor : public juce::AudioProcessorEditor {
+const juce::Colour gold(0xffe8c46a), cream(0xfff6efdc), deep(0xff06201b), emerald(0xff0f5a47);
+
+class Look : public juce::LookAndFeel_V4 {
 public:
-    explicit Editor(Processor& p) : AudioProcessorEditor(p) {
+    void drawRotarySlider(juce::Graphics& g, int x, int y, int w, int h, float pos,
+                          float start, float end, juce::Slider& s) override {
+        const auto box = juce::Rectangle<int>(x, y, w, h).toFloat();
+        const float r = juce::jmin(box.getWidth(), box.getHeight()) / 2 - 8;
+        const auto c = box.getCentre();
+        const float angle = start + pos * (end - start), thick = juce::jmax(4.0f, r * 0.08f);
+
+        auto arc = [&](float to, float width, juce::Colour col) {
+            juce::Path path;
+            path.addCentredArc(c.x, c.y, r, r, 0, start, to, true);
+            g.setColour(col);
+            g.strokePath(path, juce::PathStrokeType(width, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        };
+        arc(end, thick, juce::Colours::black.withAlpha(0.45f));
+        arc(angle, thick * 2.4f, gold.withAlpha(0.18f)); // glow
+        arc(angle, thick, gold);
+
+        const float face = r - thick - 5;
+        const auto disc = juce::Rectangle<float>(face * 2, face * 2).withCentre(c);
+        g.setColour(juce::Colours::black.withAlpha(0.35f));
+        g.fillEllipse(disc.translated(0, 5));
+        g.setGradientFill({ cream, c.x, disc.getY(), juce::Colour(0xffc9bd9c), c.x, disc.getBottom(), false });
+        g.fillEllipse(disc);
+
+        g.setColour(emerald);
+        g.drawLine({ c.getPointOnCircumference(face * 0.72f, angle),
+                     c.getPointOnCircumference(face * 0.93f, angle) }, juce::jmax(2.5f, face * 0.06f));
+        g.setColour(deep);
+        g.setFont(juce::Font(juce::FontOptions(juce::jmax(13.0f, face * 0.32f), juce::Font::bold)));
+        g.drawText(s.getTextFromValue(s.getValue()), disc, juce::Justification::centred);
+        if (s.hasKeyboardFocus(true)) { g.setColour(cream); g.drawEllipse(disc.expanded(2), 1.5f); }
+    }
+
+    void drawToggleButton(juce::Graphics& g, juce::ToggleButton& b, bool over, bool) override {
+        const auto r = b.getLocalBounds().toFloat().reduced(1);
+        const bool off = b.getToggleState();
+        g.setColour(off ? juce::Colour(0xff8c2f2f) : gold.withAlpha(over ? 0.3f : 0.15f));
+        g.fillRoundedRectangle(r, r.getHeight() / 2);
+        g.setColour(b.hasKeyboardFocus(true) ? cream : gold);
+        g.drawRoundedRectangle(r, r.getHeight() / 2, 1.5f);
+        g.setColour(cream);
+        g.setFont(juce::Font(juce::FontOptions(13.0f, juce::Font::bold)));
+        g.drawText(off ? "BYPASS" : "AKTIF", r, juce::Justification::centred);
+    }
+};
+
+class Editor : public juce::AudioProcessorEditor, private juce::Timer {
+public:
+    explicit Editor(Processor& p) : AudioProcessorEditor(p), processor(p) {
+        setLookAndFeel(&look);
         for (int i = 0; i < numKnobs; ++i) {
             auto& s = sliders[i];
             s.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
-            s.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 70, 18);
+            s.setTextBoxStyle(juce::Slider::NoTextBox, true, 0, 0);
             s.setTitle(knobs[i].name);
+            s.setWantsKeyboardFocus(true);
             addAndMakeVisible(s);
             attachments[i] = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(p.state, knobs[i].id, s);
             s.setTextValueSuffix(knobs[i].unit);
             s.setDoubleClickReturnValue(true, knobs[i].def);
-
-            labels[i].setText(knobs[i].name, juce::dontSendNotification);
-            labels[i].setJustificationType(juce::Justification::centred);
-            addAndMakeVisible(labels[i]);
         }
+        bypass.setTitle("Bypass");
         addAndMakeVisible(bypass);
         bypassAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(p.state, "bypass", bypass);
-        setSize(480, 560);
+        setSize(640, 640);
+        startTimerHz(30);
+    }
+    ~Editor() override { setLookAndFeel(nullptr); }
+
+    void paint(juce::Graphics& g) override {
+        g.setGradientFill({ emerald, 320.0f, 200.0f, deep, 0.0f, 640.0f, true });
+        g.fillAll();
+
+        // Eight-point stars: two overlaid squares.
+        g.setColour(gold.withAlpha(0.07f));
+        for (int y = 0; y <= getHeight(); y += 80)
+            for (int x = 0; x <= getWidth(); x += 80)
+                for (float turn : { 0.0f, 0.785398f }) {
+                    juce::Path sq;
+                    sq.addRectangle(x - 24.0f, y - 24.0f, 48.0f, 48.0f);
+                    g.strokePath(sq, juce::PathStrokeType(1.2f),
+                                 juce::AffineTransform::rotation(turn, (float) x, (float) y));
+                }
+
+        g.setColour(gold);
+        g.setFont(juce::Font(juce::FontOptions(30.0f, juce::Font::bold)).withExtraKerningFactor(0.25f));
+        g.drawText("HADROH HIDUP", 24, 14, 420, 40, juce::Justification::centredLeft);
+
+        // Level meter, -48 to 0 dB.
+        const auto meter = juce::Rectangle<float>(24, 66, 592, 26);
+        g.setColour(juce::Colours::black.withAlpha(0.5f));
+        g.fillRoundedRectangle(meter, 8);
+        constexpr int segments = 48;
+        const float lit = (juce::Decibels::gainToDecibels(shown, -48.0f) + 48) / 48 * segments;
+        for (int i = 0; i < segments; ++i) {
+            const auto col = i >= 45 ? juce::Colour(0xffff6b57) : i >= 36 ? gold : juce::Colour(0xff55e0a8);
+            g.setColour(col.withAlpha(i < lit ? 1.0f : 0.12f));
+            g.fillRoundedRectangle(meter.getX() + 8 + i * 12.0f, meter.getY() + 7, 8, 12, 2);
+        }
+
+        g.setColour(juce::Colours::black.withAlpha(0.28f));
+        g.fillRoundedRectangle(24, 500, 592, 128, 14);
+
+        for (int i = 0; i < numKnobs; ++i) {
+            g.setColour(i == 0 ? gold : cream);
+            g.setFont(juce::Font(juce::FontOptions(i == 0 ? 18.0f : 13.0f, juce::Font::bold)).withExtraKerningFactor(0.1f));
+            auto b = sliders[i].getBounds();
+            g.drawText(knobs[i].name, b.getX() - 20, b.getBottom() - 2, b.getWidth() + 40, 20,
+                       juce::Justification::centred);
+        }
     }
 
-    void paint(juce::Graphics& g) override { g.fillAll(juce::Colour(0xff12302b)); }
-
     void resized() override {
-        auto area = getLocalBounds().reduced(12);
-        auto place = [this](int i, juce::Rectangle<int> r) {
-            labels[i].setBounds(r.removeFromTop(20));
-            sliders[i].setBounds(r);
-        };
-        place(0, area.removeFromTop(200));
-        for (int row : { 1, 5 }) {
-            auto r = area.removeFromTop(115);
-            for (int i = row; i < row + 4; ++i) place(i, r.removeFromLeft(114));
-        }
-        place(9, area.removeFromLeft(114));
-        bypass.setBounds(area.removeFromRight(100).withSizeKeepingCentre(100, 30));
+        bypass.setBounds(512, 20, 104, 30);
+        sliders[0].setBounds(195, 104, 250, 236);                 // Impact
+        sliders[1].setBounds(30, 150, 160, 160);                  // Mid Air
+        sliders[2].setBounds(450, 150, 160, 160);                 // High Air
+        const int lower[] = { 3, 4, 9 };                          // Punch, Width, Input
+        for (int i = 0; i < 3; ++i) sliders[lower[i]].setBounds(108 + i * 162, 366, 100, 104);
+        for (int i = 0; i < 4; ++i) sliders[5 + i].setBounds(64 + i * 144, 510, 80, 92); // EQ
     }
 
 private:
+    void timerCallback() override {
+        shown = juce::jmax(processor.level.exchange(0), shown * 0.85f);
+        repaint(24, 66, 592, 26);
+    }
+
+    Processor& processor;
+    Look look;
+    float shown = 0;
     juce::Slider sliders[numKnobs];
-    juce::Label labels[numKnobs];
-    juce::ToggleButton bypass { "BYPASS" };
+    juce::ToggleButton bypass;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> attachments[numKnobs];
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> bypassAttachment;
 };

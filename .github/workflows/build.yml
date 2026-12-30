@@ -21,3 +21,8 @@ jobs:
         with:
           name: HadrohHidup-windows
           path: build/HadrohHidup_artefacts/Release/VST3/
+      - run: ./build/Release/snapshot.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: window-preview
+          path: window.png

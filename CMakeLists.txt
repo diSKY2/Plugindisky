@@ -21,3 +21,8 @@ target_link_libraries(HadrohHidup PRIVATE juce::juce_audio_utils PUBLIC juce::ju
 enable_testing()
 add_executable(dsp_test tests/dsp_test.cpp)
 add_test(NAME dsp COMMAND dsp_test)
+
+add_executable(snapshot tests/snapshot.cpp)
+target_link_libraries(snapshot PRIVATE HadrohHidup)
+target_compile_definitions(snapshot PRIVATE $<TARGET_PROPERTY:HadrohHidup,COMPILE_DEFINITIONS>)
+target_include_directories(snapshot PRIVATE $<TARGET_PROPERTY:HadrohHidup,INCLUDE_DIRECTORIES>)
