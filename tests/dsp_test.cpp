@@ -74,6 +74,18 @@ int main() {
         k.set(full);
         k.process(a.data() + half, b.data() + half, (int) a.size() - half);
         for (size_t i = 1; i < a.size(); ++i) assert(std::abs(a[i] - a[i - 1]) < 0.2f);
+
+        hh::Params boost = flat();
+        boost.bassDb = 12;
+        hh::Engine v; v.prepare(sr); v.set(boost);
+        assert(std::abs(v.responseDb(1000)) < 0.5 && v.responseDb(40) > 6);
+
+        hh::Engine m; m.prepare(sr); m.set(max);
+        Buf x = sq, y = sq;
+        m.process(x.data(), y.data(), (int) x.size());
+        const auto got = m.take();
+        assert(got.level > 0.5f && got.compDb > 1 && got.limitDb > 1);
+        assert(m.take().limitDb == 0);
     }
     std::puts("ok");
 }

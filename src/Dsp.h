@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <complex>
 
 namespace hh {
 
@@ -20,6 +21,10 @@ struct Biquad {
         z1[ch] = b1 * x - a1 * y + z2[ch];
         z2[ch] = b2 * x - a2 * y;
         return (float) y;
+    }
+    double gainDb(double w) const { // magnitude at w radians per sample
+        const auto z = std::polar(1.0, -w);
+        return 20 * std::log10(std::abs((b0 + (b1 + b2 * z) * z) / (1.0 + (a1 + a2 * z) * z)) + 1e-9);
     }
     void pass(double sr, double f, bool high) {
         const double w = 6.283185307179586 * f / sr, c = std::cos(w), al = std::sin(w) / 1.41421356;
@@ -41,8 +46,21 @@ struct Biquad {
     }
 };
 
+// Peaks since the last take(), for the window's graphs.
+struct Meters { float level = 0, compDb = 0, limitDb = 0; };
+
 class Engine {
 public:
+    Meters take() { const Meters m = meters; meters = {}; return m; }
+
+    // EQ curve including the air boosts.
+    double responseDb(double f) const {
+        double db = 0;
+        for (auto* b : { &hpf, &bass, &mud, &vocal, &treble, &airMid, &airHigh })
+            db += b->gainDb(6.283185307179586 * f / sr);
+        return db;
+    }
+
     void prepare(double sampleRate) {
         const Params keep = target;
         *this = Engine();
@@ -86,6 +104,8 @@ public:
             // Compressor, up to 3:1 above -12 dB.
             follow(env, std::max(std::abs(s[0]), std::abs(s[1])), compAtk, compRel);
             const float over = std::max(20 * std::log10(env + 1e-7f) + 12, 0.0f);
+            meters.level = std::max(meters.level, env);
+            meters.compDb = std::max(meters.compDb, cur.impact * over * 2 / 3);
             const float g = std::pow(10.0f, cur.impact * (4 - over * 2 / 3) / 20);
 
             const float mid = (s[0] + s[1]) * 0.5f * g;
@@ -96,6 +116,7 @@ public:
             const float peak = std::max(std::abs(s[0]), std::abs(s[1]));
             const float need = peak > ceiling ? ceiling / peak : 1;
             lim = need < lim ? need : need + limRel * (lim - need);
+            meters.limitDb = std::max(meters.limitDb, -20 * std::log10(lim + 1e-7f));
             left[i] = std::clamp(s[0] * lim, -ceiling, ceiling);
             right[i] = std::clamp(s[1] * lim, -ceiling, ceiling);
         }
@@ -135,6 +156,7 @@ private:
     }
 
     double sr = 48000;
+    Meters meters;
     Params target, cur;
     bool started = false;
     unsigned count = 0;

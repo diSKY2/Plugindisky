@@ -52,10 +52,29 @@ public:
     }
 
     // Loudest sample since the window last asked.
-    std::atomic<float> level { 0 };
+    std::atomic<float> level { 0 }, compIn { 0 }, compDb { 0 }, limitDb { 0 };
+
+    hh::Params params() const {
+        hh::Params p;
+        p.inputDb = value("input");
+        p.impact = value("impact") / 100;
+        p.midAirDb = value("midair");
+        p.highAirDb = value("highair");
+        p.punch = value("punch") / 100;
+        p.width = value("width") / 100;
+        p.bassDb = value("bass");
+        p.mudDb = value("mud");
+        p.vocalDb = value("vocal");
+        p.trebleDb = value("treble");
+        return p;
+    }
 
     void processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi) override {
         process(buffer, midi);
+        const auto m = engine.take();
+        compIn = std::max(compIn.load(), m.level);
+        compDb = std::max(compDb.load(), m.compDb);
+        limitDb = std::max(limitDb.load(), m.limitDb);
         level = std::max(level.load(), buffer.getMagnitude(0, buffer.getNumSamples()));
     }
 
@@ -99,21 +118,6 @@ public:
 
 private:
     float value(const char* id) const { return state.getRawParameterValue(id)->load(); }
-    hh::Params params() const {
-        hh::Params p;
-        p.inputDb = value("input");
-        p.impact = value("impact") / 100;
-        p.midAirDb = value("midair");
-        p.highAirDb = value("highair");
-        p.punch = value("punch") / 100;
-        p.width = value("width") / 100;
-        p.bassDb = value("bass");
-        p.mudDb = value("mud");
-        p.vocalDb = value("vocal");
-        p.trebleDb = value("treble");
-        return p;
-    }
-
     hh::Engine engine;
     juce::AudioBuffer<float> spare;
 };
@@ -168,9 +172,126 @@ public:
     }
 };
 
+// EQ curve, compressor curve and gain-reduction history.
+class Graphs : public juce::Component {
+public:
+    explicit Graphs(Processor& p) : processor(p) {}
+
+    void tick() {
+        in = juce::jmax(processor.compIn.exchange(0), in * 0.85f);
+        std::rotate(std::begin(comp), std::begin(comp) + 1, std::end(comp));
+        std::rotate(std::begin(limit), std::begin(limit) + 1, std::end(limit));
+        comp[points - 1] = processor.compDb.exchange(0);
+        limit[points - 1] = processor.limitDb.exchange(0);
+        repaint();
+    }
+
+    void paint(juce::Graphics& g) override {
+        const auto params = processor.params();
+        drawEq(g, panel(g, { 0, 0, 336, 214 }, "EQUALIZER"), params);
+        drawComp(g, panel(g, { 0, 224, 336, 184 }, "KOMPRESOR"), params.impact);
+        drawHistory(g, panel(g, { 0, 418, 336, 144 }, "PENGURANGAN: KOMPRESOR (emas) / LIMITER (merah)"));
+    }
+
+private:
+    static juce::Rectangle<float> panel(juce::Graphics& g, juce::Rectangle<int> r, const char* title) {
+        g.setColour(juce::Colours::black.withAlpha(0.4f));
+        g.fillRoundedRectangle(r.toFloat(), 12);
+        g.setColour(gold);
+        g.setFont(juce::Font(juce::FontOptions(11.0f, juce::Font::bold)));
+        g.drawText(title, r.removeFromTop(24).reduced(10, 0), juce::Justification::centredLeft);
+        return r.reduced(10, 4).toFloat();
+    }
+
+    void drawEq(juce::Graphics& g, juce::Rectangle<float> r, const hh::Params& params) {
+        const double rate = processor.getSampleRate() > 0 ? processor.getSampleRate() : 48000;
+        hh::Engine view;
+        view.prepare(rate);
+        view.set(params);
+        auto xOf = [&](double f) { return r.getX() + r.getWidth() * (float) (std::log(f / 20) / std::log(1000.0)); };
+        auto yOf = [&](double db) { return r.getCentreY() - (float) juce::jlimit(-18.0, 18.0, db) / 18 * r.getHeight() / 2; };
+
+        g.setFont(juce::Font(juce::FontOptions(10.0f)));
+        for (double f : { 100.0, 1000.0, 10000.0 }) {
+            g.setColour(cream.withAlpha(0.15f));
+            g.drawVerticalLine((int) xOf(f), r.getY(), r.getBottom());
+            g.setColour(cream.withAlpha(0.6f));
+            g.drawText(f < 1000 ? "100" : f < 10000 ? "1k" : "10k", (int) xOf(f) + 3, (int) r.getBottom() - 12, 30, 12,
+                       juce::Justification::left);
+        }
+        g.setColour(cream.withAlpha(0.3f));
+        g.drawHorizontalLine((int) yOf(0), r.getX(), r.getRight());
+
+        juce::Path curve;
+        for (int i = 0; i <= 160; ++i) {
+            const double f = 20 * std::pow(1000.0, i / 160.0);
+            const juce::Point<float> pt { xOf(f), yOf(view.responseDb(juce::jmin(f, rate * 0.49))) };
+            if (i == 0) curve.startNewSubPath(pt); else curve.lineTo(pt);
+        }
+        juce::Path fill(curve);
+        fill.lineTo(r.getRight(), yOf(0));
+        fill.lineTo(r.getX(), yOf(0));
+        fill.closeSubPath();
+        g.setColour(gold.withAlpha(0.18f));
+        g.fillPath(fill);
+        g.setColour(gold);
+        g.strokePath(curve, juce::PathStrokeType(2.5f));
+    }
+
+    // Same law as the engine: up to 3:1 above -12 dB, plus makeup, all scaled by Impact.
+    void drawComp(juce::Graphics& g, juce::Rectangle<float> r, float impact) {
+        const auto box = r.withSizeKeepingCentre(r.getHeight(), r.getHeight()).withX(r.getX());
+        auto outOf = [impact](float db) { return db + impact * (4 - juce::jmax(db + 12, 0.0f) * 2 / 3); };
+        auto at = [&](float db, float out) {
+            return juce::Point<float>(box.getX() + (db + 48) / 48 * box.getWidth(),
+                                      box.getBottom() - (juce::jlimit(-48.0f, 0.0f, out) + 48) / 48 * box.getHeight());
+        };
+        g.setColour(cream.withAlpha(0.2f));
+        g.drawRect(box);
+        g.drawLine({ at(-48, -48), at(0, 0) });
+        juce::Path curve;
+        curve.startNewSubPath(at(-48, outOf(-48)));
+        for (int db = -47; db <= 0; ++db) curve.lineTo(at((float) db, outOf((float) db)));
+        g.setColour(gold);
+        g.strokePath(curve, juce::PathStrokeType(2.5f));
+
+        const float now = juce::jlimit(-48.0f, 0.0f, juce::Decibels::gainToDecibels(in, -48.0f));
+        g.setColour(cream);
+        g.fillEllipse(juce::Rectangle<float>(9, 9).withCentre(at(now, outOf(now))));
+
+        auto text = r.withLeft(box.getRight() + 14);
+        g.setFont(juce::Font(juce::FontOptions(13.0f)));
+        for (auto line : { juce::String("Mulai: -12 dB"),
+                           "Masuk: " + juce::String(now, 1) + " dB",
+                           "Tekan: " + juce::String(comp[points - 1], 1) + " dB",
+                           "Limiter: " + juce::String(limit[points - 1], 1) + " dB" })
+            g.drawText(line, text.removeFromTop(22), juce::Justification::centredLeft);
+    }
+
+    // Newest on the right; bars hang from the top, full height is 12 dB.
+    void drawHistory(juce::Graphics& g, juce::Rectangle<float> r) {
+        const float step = r.getWidth() / points;
+        auto bars = [&](const float* values, juce::Colour colour) {
+            g.setColour(colour);
+            for (int i = 0; i < points; ++i)
+                g.fillRect(r.getX() + i * step, r.getY(), step * 0.8f,
+                           juce::jmin(values[i], 12.0f) / 12 * r.getHeight());
+        };
+        bars(comp, gold.withAlpha(0.8f));
+        bars(limit, juce::Colour(0xffff6b57).withAlpha(0.85f));
+        g.setColour(cream.withAlpha(0.25f));
+        g.drawHorizontalLine((int) r.getY(), r.getX(), r.getRight());
+    }
+
+    static constexpr int points = 120;
+    Processor& processor;
+    float in = 0, comp[points] = {}, limit[points] = {};
+};
+
 class Editor : public juce::AudioProcessorEditor, private juce::Timer {
 public:
-    explicit Editor(Processor& p) : AudioProcessorEditor(p), processor(p) {
+    explicit Editor(Processor& p) : AudioProcessorEditor(p), processor(p), graphs(p) {
+        addAndMakeVisible(graphs);
         setLookAndFeel(&look);
         for (int i = 0; i < numKnobs; ++i) {
             auto& s = sliders[i];
@@ -186,13 +307,13 @@ public:
         bypass.setTitle("Bypass");
         addAndMakeVisible(bypass);
         bypassAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(p.state, "bypass", bypass);
-        setSize(640, 640);
+        setSize(1000, 640);
         startTimerHz(30);
     }
     ~Editor() override { setLookAndFeel(nullptr); }
 
     void paint(juce::Graphics& g) override {
-        g.setGradientFill({ emerald, 320.0f, 200.0f, deep, 0.0f, 640.0f, true });
+        g.setGradientFill({ emerald, 420.0f, 200.0f, deep, 0.0f, 640.0f, true });
         g.fillAll();
 
         // Eight-point stars: two overlaid squares.
@@ -235,7 +356,8 @@ public:
     }
 
     void resized() override {
-        bypass.setBounds(512, 20, 104, 30);
+        bypass.setBounds(872, 20, 104, 30);
+        graphs.setBounds(640, 66, 336, 562);
         sliders[0].setBounds(195, 104, 250, 236);                 // Impact
         sliders[1].setBounds(30, 150, 160, 160);                  // Mid Air
         sliders[2].setBounds(450, 150, 160, 160);                 // High Air
@@ -248,9 +370,11 @@ private:
     void timerCallback() override {
         shown = juce::jmax(processor.level.exchange(0), shown * 0.85f);
         repaint(24, 66, 592, 26);
+        graphs.tick();
     }
 
     Processor& processor;
+    Graphs graphs;
     Look look;
     float shown = 0;
     juce::Slider sliders[numKnobs];
