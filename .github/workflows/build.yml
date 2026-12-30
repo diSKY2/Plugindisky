@@ -1,0 +1,23 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build -A x64
+      - run: cmake --build build --config Release --parallel
+      - run: ctest --test-dir build -C Release --output-on-failure
+      - name: pluginval
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_Windows.zip -OutFile pv.zip
+          Expand-Archive pv.zip .
+          $plugin = (Resolve-Path "build/HadrohHidup_artefacts/Release/VST3/Hadroh Hidup.vst3").Path
+          $p = Start-Process ./pluginval.exe -ArgumentList "--strictness-level 5 --validate-in-process --output-dir logs --validate `"$plugin`"" -Wait -PassThru
+          Get-ChildItem logs -ErrorAction SilentlyContinue | Get-Content
+          exit $p.ExitCode
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HadrohHidup-windows
+          path: build/HadrohHidup_artefacts/Release/VST3/
