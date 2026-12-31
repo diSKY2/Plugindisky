@@ -3,8 +3,6 @@ on: [push, workflow_dispatch]
 jobs:
   windows:
     runs-on: windows-2022
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v4
       - run: cmake -S . -B build -A x64
@@ -28,9 +26,3 @@ jobs:
         with:
           name: window-preview
           path: window.png
-      # temporary: publish the window picture to a branch for checking
-      - shell: bash
-        run: |
-          git config user.name ci && git config user.email ci@users.noreply.github.com
-          git checkout -q --orphan preview && git rm -rfq --cached .
-          git add -f window.png && git commit -qm preview && git push -qf origin preview
